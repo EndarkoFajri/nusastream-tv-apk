@@ -30,10 +30,17 @@ jobs:
 
       - name: Allow Internet & Cleartext HTTP in AndroidManifest
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          sed -i 's/<manifest/<manifest xmlns:android="http:\/\/schemas.android.com\/apk\/res\/android"/' "$MANIFEST" || true
-          sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>' "$MANIFEST"
-          sed -i 's/<application/<application android:usesCleartextTraffic="true"/' "$MANIFEST"
+          python3 -c '
+          p = "android/app/src/main/AndroidManifest.xml"
+          with open(p, "r") as f:
+              s = f.read()
+          if "android.permission.INTERNET" not in s:
+              s = s.replace("<application", "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <application", 1)
+          if "usesCleartextTraffic" not in s:
+              s = s.replace("<application", "<application android:usesCleartextTraffic=\"true\"", 1)
+          with open(p, "w") as f:
+              f.write(s)
+          '
 
       - name: Install dependencies
         run: flutter pub get
