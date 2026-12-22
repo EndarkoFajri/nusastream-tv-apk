@@ -36,36 +36,60 @@ class NusaStreamApp extends StatelessWidget {
   }
 }
 
-class Channel {
-  final String id;
-  final String name;
-  final String logo;
-  final String group;
+class StreamSource {
   final String url;
   final String referer;
   final String origin;
   final String ua;
 
-  Channel({
-    required this.id,
-    required this.name,
-    required this.logo,
-    required this.group,
+  StreamSource({
     required this.url,
     required this.referer,
     required this.origin,
     required this.ua,
   });
+}
 
-  factory Channel.fromJson(Map<String, dynamic> j) => Channel(
-        id: (j['id'] ?? '').toString(),
-        name: (j['name'] ?? 'Channel').toString(),
-        logo: (j['logo'] ?? '').toString(),
-        group: (j['group'] ?? 'Lainnya').toString(),
-        url: (j['url'] ?? '').toString(),
-        referer: (j['referer'] ?? '').toString(),
-        origin: (j['origin'] ?? '').toString(),
-        ua: (j['ua'] ?? '').toString(),
+class Channel {
+  final String name;
+  final String logo;
+  final String group;
+  final List<StreamSource> sources;
+
+  Channel({
+    required this.name,
+    required this.logo,
+    required this.group,
+    required this.sources,
+  });
+
+  String get primaryKey => name.trim().toLowerCase();
+}
+
+class SportEvent {
+  final String time;
+  final String sport;
+  final String league;
+  final String title;
+  final String status;
+  final String channelKeyword;
+
+  SportEvent({
+    required this.time,
+    required this.sport,
+    required this.league,
+    required this.title,
+    required this.status,
+    required this.channelKeyword,
+  });
+
+  factory SportEvent.fromJson(Map<String, dynamic> j) => SportEvent(
+        time: (j['time'] ?? '').toString(),
+        sport: (j['sport'] ?? 'Olahraga').toString(),
+        league: (j['league'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        status: (j['status'] ?? 'SEGERA').toString(),
+        channelKeyword: (j['channel_keyword'] ?? '').toString(),
       );
 }
 
@@ -79,14 +103,20 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   static const String defaultPlaylistUrl =
       'https://nusastream-proxy.endarko.workers.dev/playlist';
+  static const String eventsUrl =
+      'https://nusastream-proxy.endarko.workers.dev/events';
 
+  List<String> extraPlaylists = [];
   List<Channel> allChannels = [];
   List<Channel> filteredChannels = [];
+  List<SportEvent> sportEvents = [];
   List<String> categories = ['Semua', 'Favorit'];
   Set<String> favorites = {};
   String activeCategory = 'Semua';
   String searchQuery = '';
+
   Channel? activeChannel;
+  int activeSourceIndex = 0;
 
   bool isLoadingList = true;
   String? listError;
@@ -98,40 +128,83 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
-    _loadPrefsAndPlaylist();
+    _loadPrefsAndData();
   }
 
-  Future<void> _loadPrefsAndPlaylist() async {
+  Future<void> _loadPrefsAndData() async {
     final prefs = await SharedPreferences.getInstance();
     favorites = (prefs.getStringList('ns_favs') ?? []).toSet();
-    await _fetchPlaylist();
+    extraPlaylists = prefs.getStringList('ns_extra_playlists') ?? [];
+    await Future.wait([_fetchAllPlaylists(), _fetchEvents()]);
   }
 
-  Future<void> _fetchPlaylist() async {
+  Future<void> _fetchAllPlaylists() async {
     setState(() {
       isLoadingList = true;
       listError = null;
     });
-    try {
-      final res = await http
-          .get(Uri.parse(defaultPlaylistUrl))
-          .timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) throw Exception('HTTP ${res.statusCode}');
-      final data = jsonDecode(utf8.decode(res.bodyBytes));
-      final list = (data['channels'] as List)
-          .map((e) => Channel.fromJson(e as Map<String, dynamic>))
-          .where((c) => c.url.isNotEmpty)
-          .toList();
 
+    final urls = [defaultPlaylistUrl, ...extraPlaylists];
+    final Map<String, Channel> merged = {};
+
+    try {
+      for (final url in urls) {
+        try {
+          final res = await http
+              .get(Uri.parse(url))
+              .timeout(const Duration(seconds: 20));
+          if (res.statusCode != 200) continue;
+
+          final data = jsonDecode(utf8.decode(res.bodyBytes));
+          final list = (data['channels'] as List?) ?? [];
+
+          for (final item in list) {
+            final j = item as Map<String, dynamic>;
+            final streamUrl = (j['url'] ?? '').toString().trim();
+            if (streamUrl.isEmpty) continue;
+
+            final name = (j['name'] ?? 'Channel').toString().trim();
+            final key = name.toLowerCase();
+            final source = StreamSource(
+              url: streamUrl,
+              referer: (j['referer'] ?? '').toString(),
+              origin: (j['origin'] ?? '').toString(),
+              ua: (j['ua'] ?? '').toString(),
+            );
+
+            if (merged.containsKey(key)) {
+              final existing = merged[key]!;
+              if (!existing.sources.any((s) => s.url == streamUrl)) {
+                existing.sources.add(source);
+              }
+            } else {
+              merged[key] = Channel(
+                name: name,
+                logo: (j['logo'] ?? '').toString(),
+                group: (j['group'] ?? 'Lainnya').toString(),
+                sources: [source],
+              );
+            }
+          }
+        } catch (_) {
+          // Otomatis lanjut ke URL playlist berikutnya jika yang ini gagal
+        }
+      }
+
+      if (merged.isEmpty) {
+        throw Exception('Semua playlist gagal dimuat');
+      }
+
+      final result = merged.values.toList();
       final groupCount = <String, int>{};
-      for (final c in list) {
+      for (final c in result) {
         groupCount[c.group] = (groupCount[c.group] ?? 0) + 1;
       }
       final sortedGroups = groupCount.entries.toList()
         ..sort((a, b) => b.value.compareTo(a.value));
 
       setState(() {
-        allChannels = list;
+        allChannels = result;
         categories = [
           'Semua',
           'Favorit',
@@ -140,8 +213,9 @@ class _HomePageState extends State<HomePage> {
         isLoadingList = false;
       });
       _applyFilter();
-      if (allChannels.isNotEmpty) {
-        _playChannel(allChannels.first);
+
+      if (activeChannel == null && allChannels.isNotEmpty) {
+        _playChannel(allChannels.first, sourceIndex: 0);
       }
     } catch (e) {
       setState(() {
@@ -151,11 +225,28 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _fetchEvents() async {
+    try {
+      final res = await http
+          .get(Uri.parse(eventsUrl))
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final data = jsonDecode(utf8.decode(res.bodyBytes));
+        final list = (data['events'] as List?) ?? [];
+        setState(() {
+          sportEvents = list
+              .map((e) => SportEvent.fromJson(e as Map<String, dynamic>))
+              .toList();
+        });
+      }
+    } catch (_) {}
+  }
+
   void _applyFilter() {
     final q = searchQuery.trim().toLowerCase();
     setState(() {
       filteredChannels = allChannels.where((ch) {
-        if (activeCategory == 'Favorit' && !favorites.contains(ch.url)) {
+        if (activeCategory == 'Favorit' && !favorites.contains(ch.primaryKey)) {
           return false;
         }
         if (activeCategory != 'Semua' &&
@@ -173,22 +264,23 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  Future<void> _toggleFav(String url) async {
+  Future<void> _toggleFav(Channel ch) async {
     final prefs = await SharedPreferences.getInstance();
     setState(() {
-      if (favorites.contains(url)) {
-        favorites.remove(url);
+      if (favorites.contains(ch.primaryKey)) {
+        favorites.remove(ch.primaryKey);
       } else {
-        favorites.add(url);
+        favorites.add(ch.primaryKey);
       }
     });
     await prefs.setStringList('ns_favs', favorites.toList());
     _applyFilter();
   }
 
-  Future<void> _playChannel(Channel ch) async {
+  Future<void> _playChannel(Channel ch, {int sourceIndex = 0}) async {
     setState(() {
       activeChannel = ch;
+      activeSourceIndex = sourceIndex;
       isBufferingVideo = true;
       videoError = null;
     });
@@ -197,19 +289,19 @@ class _HomePageState extends State<HomePage> {
     _controller = null;
     await old?.dispose();
 
-    // Kirim header Referer / Origin / User-Agent langsung dari HP (bukan lewat proxy Cloudflare)
+    final src = ch.sources[sourceIndex];
     final headers = <String, String>{};
-    if (ch.ua.isNotEmpty) headers['User-Agent'] = ch.ua;
-    if (ch.referer.isNotEmpty) headers['Referer'] = ch.referer;
-    if (ch.origin.isNotEmpty) headers['Origin'] = ch.origin;
+    if (src.ua.isNotEmpty) headers['User-Agent'] = src.ua;
+    if (src.referer.isNotEmpty) headers['Referer'] = src.referer;
+    if (src.origin.isNotEmpty) headers['Origin'] = src.origin;
 
     try {
       final ctrl = VideoPlayerController.networkUrl(
-        Uri.parse(ch.url),
+        Uri.parse(src.url),
         httpHeaders: headers,
       );
       _controller = ctrl;
-      await ctrl.initialize();
+      await ctrl.initialize().timeout(const Duration(seconds: 12));
       await ctrl.play();
       if (mounted) {
         setState(() {
@@ -217,19 +309,272 @@ class _HomePageState extends State<HomePage> {
         });
       }
     } catch (e) {
+      // Auto-Fallback: langsung pindah ke Server 2, 3, dst. jika Server 1 gagal
+      if (sourceIndex + 1 < ch.sources.length) {
+        if (mounted) {
+          _playChannel(ch, sourceIndex: sourceIndex + 1);
+        }
+        return;
+      }
+
       if (mounted) {
         setState(() {
           isBufferingVideo = false;
-          videoError = 'Gagal memutar ${ch.name}\n($e)';
+          videoError =
+              'Semua server (${ch.sources.length}) untuk ${ch.name} sedang offline.';
         });
       }
     }
   }
 
-  @override
-  void dispose() {
-    _controller?.dispose();
-    super.dispose();
+  void _openEventsSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF18181B),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.65,
+          maxChildSize: 0.9,
+          builder: (_, scrollCtrl) {
+            return Column(
+              children: [
+                const SizedBox(height: 10),
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.sports_soccer,
+                          color: Color(0xFF22D3EE)),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Jadwal Event Olahraga',
+                          style: TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.refresh, size: 20),
+                        onPressed: () async {
+                          await _fetchEvents();
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          _openEventsSheet();
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1, color: Color(0xFF27272A)),
+                Expanded(
+                  child: sportEvents.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'Belum ada jadwal pertandingan hari ini.',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                        )
+                      : ListView.separated(
+                          controller: scrollCtrl,
+                          padding: const EdgeInsets.all(12),
+                          itemCount: sportEvents.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 8),
+                          itemBuilder: (_, i) {
+                            final ev = sportEvents[i];
+                            final isLive = ev.status.toUpperCase() == 'LIVE';
+                            return Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF09090B),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: isLive
+                                      ? Colors.redAccent.withOpacity(0.6)
+                                      : const Color(0xFF27272A),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 6,
+                                                      vertical: 2),
+                                              decoration: BoxDecoration(
+                                                color: isLive
+                                                    ? Colors.red
+                                                    : const Color(0xFF27272A),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                              ),
+                                              child: Text(
+                                                ev.status,
+                                                style: const TextStyle(
+                                                    fontSize: 9,
+                                                    fontWeight:
+                                                        FontWeight.bold),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '${ev.time} • ${ev.league}',
+                                              style: const TextStyle(
+                                                  fontSize: 11,
+                                                  color: Colors.white60),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          ev.title,
+                                          style: const TextStyle(
+                                              fontSize: 14,
+                                              fontWeight: FontWeight.bold),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          '${ev.sport} • Channel: ${ev.channelKeyword}',
+                                          style: const TextStyle(
+                                              fontSize: 11,
+                                              color: Color(0xFF22D3EE)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  ElevatedButton(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFF06B6D4),
+                                      foregroundColor: Colors.black,
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 12, vertical: 8),
+                                    ),
+                                    onPressed: () {
+                                      Navigator.pop(ctx);
+                                      if (allChannels.isEmpty) return;
+                                      final kw =
+                                          ev.channelKeyword.toLowerCase();
+                                      final match = allChannels.firstWhere(
+                                        (c) =>
+                                            c.name.toLowerCase().contains(kw),
+                                        orElse: () => allChannels.first,
+                                      );
+                                      _playChannel(match, sourceIndex: 0);
+                                    },
+                                    child: const Text(
+                                      'Tonton',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _openManagePlaylistsDialog() {
+    final textCtrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: const Color(0xFF18181B),
+          title: const Text('Kelola URL Playlist',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: textCtrl,
+                  style: const TextStyle(fontSize: 12),
+                  decoration: const InputDecoration(
+                    hintText: 'Tempel URL playlist JSON tambahan...',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                ...extraPlaylists.map(
+                  (u) => ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(u,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 11)),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.delete,
+                          size: 18, color: Colors.redAccent),
+                      onPressed: () async {
+                        extraPlaylists.remove(u);
+                        final prefs = await SharedPreferences.getInstance();
+                        await prefs.setStringList(
+                            'ns_extra_playlists', extraPlaylists);
+                        setDialogState(() {});
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Tutup'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                final val = textCtrl.text.trim();
+                if (val.isNotEmpty && !extraPlaylists.contains(val)) {
+                  extraPlaylists.add(val);
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.setStringList(
+                      'ns_extra_playlists', extraPlaylists);
+                  textCtrl.clear();
+                  setDialogState(() {});
+                }
+                if (ctx.mounted) Navigator.pop(ctx);
+                _fetchAllPlaylists();
+              },
+              child: const Text('Simpan & Muat'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildPlayer() {
@@ -246,12 +591,15 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           if (isBufferingVideo)
-            const Column(
+            Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                CircularProgressIndicator(color: Color(0xFF06B6D4)),
-                SizedBox(height: 10),
-                Text('Memuat siaran...', style: TextStyle(fontSize: 12)),
+                const CircularProgressIndicator(color: Color(0xFF06B6D4)),
+                const SizedBox(height: 10),
+                Text(
+                  'Memuat ${activeChannel?.name ?? ''} (Server ${activeSourceIndex + 1})...',
+                  style: const TextStyle(fontSize: 12),
+                ),
               ],
             ),
           if (videoError != null && !isBufferingVideo)
@@ -263,15 +611,15 @@ class _HomePageState extends State<HomePage> {
                   const Icon(Icons.error_outline,
                       color: Colors.redAccent, size: 36),
                   const SizedBox(height: 8),
-                  Text(
-                    videoError!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12, color: Colors.white70),
-                  ),
+                  Text(videoError!,
+                      textAlign: TextAlign.center,
+                      style:
+                          const TextStyle(fontSize: 12, color: Colors.white70)),
                   const SizedBox(height: 10),
                   if (activeChannel != null)
                     ElevatedButton.icon(
-                      onPressed: () => _playChannel(activeChannel!),
+                      onPressed: () =>
+                          _playChannel(activeChannel!, sourceIndex: 0),
                       icon: const Icon(Icons.refresh, size: 16),
                       label: const Text('Coba Lagi'),
                     ),
@@ -289,14 +637,11 @@ class _HomePageState extends State<HomePage> {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                     decoration: BoxDecoration(
-                      color: Colors.red,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Text(
-                      'LIVE',
-                      style:
-                          TextStyle(fontSize: 10, fontWeight: FontWeight.bold),
-                    ),
+                        color: Colors.red,
+                        borderRadius: BorderRadius.circular(4)),
+                    child: const Text('LIVE',
+                        style: TextStyle(
+                            fontSize: 10, fontWeight: FontWeight.bold)),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -311,14 +656,38 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                   ),
+                  if (activeChannel!.sources.length > 1)
+                    PopupMenuButton<int>(
+                      initialValue: activeSourceIndex,
+                      onSelected: (i) =>
+                          _playChannel(activeChannel!, sourceIndex: i),
+                      itemBuilder: (_) => List.generate(
+                        activeChannel!.sources.length,
+                        (i) => PopupMenuItem(
+                            value: i, child: Text('Server ${i + 1}')),
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.black54,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Text(
+                          'Server ${activeSourceIndex + 1}/${activeChannel!.sources.length}',
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ),
                   IconButton(
                     icon: Icon(
-                      favorites.contains(activeChannel!.url)
+                      favorites.contains(activeChannel!.primaryKey)
                           ? Icons.star
                           : Icons.star_border,
                       color: Colors.amber,
                     ),
-                    onPressed: () => _toggleFav(activeChannel!.url),
+                    onPressed: () => _toggleFav(activeChannel!),
                   ),
                 ],
               ),
@@ -342,7 +711,7 @@ class _HomePageState extends State<HomePage> {
               },
               style: const TextStyle(fontSize: 13),
               decoration: InputDecoration(
-                hintText: 'Cari channel (SCTV, RCTI, Berita...)',
+                hintText: 'Cari channel...',
                 prefixIcon: const Icon(Icons.search, size: 18),
                 isDense: true,
                 filled: true,
@@ -384,11 +753,11 @@ class _HomePageState extends State<HomePage> {
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Text('Gagal memuat playlist: $listError',
+                            Text('Error: $listError',
                                 textAlign: TextAlign.center),
                             const SizedBox(height: 8),
                             ElevatedButton(
-                              onPressed: _fetchPlaylist,
+                              onPressed: _fetchAllPlaylists,
                               child: const Text('Muat Ulang'),
                             ),
                           ],
@@ -398,8 +767,9 @@ class _HomePageState extends State<HomePage> {
                         itemCount: filteredChannels.length,
                         itemBuilder: (context, index) {
                           final ch = filteredChannels[index];
-                          final isActive = activeChannel?.url == ch.url;
-                          final isFav = favorites.contains(ch.url);
+                          final isActive =
+                              activeChannel?.primaryKey == ch.primaryKey;
+                          final isFav = favorites.contains(ch.primaryKey);
                           return ListTile(
                             dense: true,
                             selected: isActive,
@@ -427,7 +797,9 @@ class _HomePageState extends State<HomePage> {
                               ),
                             ),
                             subtitle: Text(
-                              ch.group,
+                              ch.sources.length > 1
+                                  ? '${ch.group} • ${ch.sources.length} Server'
+                                  : ch.group,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -439,9 +811,9 @@ class _HomePageState extends State<HomePage> {
                                 size: 18,
                                 color: isFav ? Colors.amber : Colors.white38,
                               ),
-                              onPressed: () => _toggleFav(ch.url),
+                              onPressed: () => _toggleFav(ch),
                             ),
-                            onTap: () => _playChannel(ch),
+                            onTap: () => _playChannel(ch, sourceIndex: 0),
                           );
                         },
                       ),
@@ -458,23 +830,25 @@ class _HomePageState extends State<HomePage> {
     return Scaffold(
       appBar: AppBar(
         backgroundColor: const Color(0xFF09090B),
-        title: const Text(
-          'NusaStream TV',
-          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-        ),
+        title: const Text('NusaStream TV',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
         actions: [
-          Center(
-            child: Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Text(
-                '${allChannels.length} ch',
-                style: const TextStyle(fontSize: 11, color: Color(0xFF22D3EE)),
-              ),
-            ),
+          TextButton.icon(
+            onPressed: _openEventsSheet,
+            icon: const Icon(Icons.sports_soccer,
+                size: 18, color: Color(0xFF22D3EE)),
+            label: const Text('Event',
+                style: TextStyle(color: Colors.white, fontSize: 12)),
           ),
           IconButton(
+            tooltip: 'Kelola Playlist URL',
+            icon: const Icon(Icons.playlist_add, size: 22),
+            onPressed: _openManagePlaylistsDialog,
+          ),
+          IconButton(
+            tooltip: 'Muat Ulang',
             icon: const Icon(Icons.refresh, size: 20),
-            onPressed: _fetchPlaylist,
+            onPressed: _fetchAllPlaylists,
           ),
         ],
       ),
